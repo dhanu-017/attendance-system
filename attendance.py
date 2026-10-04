@@ -1,5 +1,6 @@
 
 from database import get_db_connection
+from branch_utils import normalize_branch
 
 
 def mark_attendance(event_id, register_number, student_name, branch, year):
@@ -33,7 +34,7 @@ def mark_attendance(event_id, register_number, student_name, branch, year):
         # Validate student details
         register_number = register_number.strip().upper()
         student_name = student_name.strip()
-        branch = branch.strip().upper()
+        branch = normalize_branch(branch)
 
         if not register_number or not student_name or not branch:
             return {

@@ -2,6 +2,7 @@ import csv
 from pathlib import Path
 
 import pandas as pd
+import re
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -9,6 +10,7 @@ from reportlab.lib.enums import TA_CENTER
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
 from database import get_db_connection
+from branch_utils import normalize_branch
 
 
 REPORT_DIR = Path(__file__).resolve().parent / "reports"
@@ -50,6 +52,9 @@ def get_event_data(event_id, branch=None, year=None):
         if event is None:
             raise ValueError("Event not found.")
 
+        # Fetch the event's attendance first, then normalize branch values.
+        # This also makes reports work with older records stored as values
+        # such as "B.TECH: AIML" before branch normalization was added.
         rows = conn.execute(
             """
             SELECT
@@ -61,11 +66,9 @@ def get_event_data(event_id, branch=None, year=None):
             FROM attendance a
             JOIN students s ON a.student_id = s.id
             WHERE a.event_id = ?
-              AND (? IS NULL OR s.branch = ?)
-              AND (? IS NULL OR s.year = ?)
             ORDER BY s.branch, s.year, s.register_number
             """,
-            (event_id, branch, branch, year, year)
+            (event_id,)
         ).fetchall()
     finally:
         conn.close()
@@ -80,6 +83,19 @@ def get_event_data(event_id, branch=None, year=None):
             "check_in_time",
         ],
     )
+
+    if not data.empty:
+        data["branch"] = data["branch"].map(normalize_branch)
+
+    if branch:
+        normalized_filter = normalize_branch(branch)
+        data = data[data["branch"] == normalized_filter]
+
+    if year is not None:
+        data = data[data["year"] == int(year)]
+
+    if not data.empty:
+        data = data.sort_values(["branch", "year", "register_number"])
 
     return dict(event), data
 
@@ -148,11 +164,26 @@ def generate_excel(event_id, branch=None, year=None):
     return filename
 
 
+def _safe_report_name(value):
+    """Keep event names readable while making them safe as downloaded filenames."""
+    text = str(value or "").strip()
+    text = re.sub(r"[\\/:*?\"<>|]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    return text or "Attendance Report"
+
+
 def generate_pdf(event_id, branch=None, year=None):
     """Generate the requested PDF: event details followed by only the filtered student list."""
     event, data = get_event_data(event_id, branch, year)
 
-    filename = REPORT_DIR / f"event_{event_id}_attendance.pdf"
+    # Use the actual event name in the downloaded filename. For example:
+    # "AI WORKSHOP AIML 3year.pdf"
+    filename_parts = [_safe_report_name(event["event_name"])]
+    if branch:
+        filename_parts.append(normalize_branch(branch))
+    if year is not None:
+        filename_parts.append(f"{int(year)}year")
+    filename = REPORT_DIR / (" ".join(filename_parts) + ".pdf")
 
     doc = SimpleDocTemplate(
         str(filename),

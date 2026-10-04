@@ -22,6 +22,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from database import init_db, get_db_connection
 from attendance import mark_attendance, get_event_attendance
 from year_calculator import calculate_year
+from branch_utils import normalize_branch
 from report_generator import (
     generate_csv, generate_excel, generate_pdf
 )
@@ -510,13 +511,19 @@ def reports(event_id):
             "SELECT * FROM events WHERE id = ?", (event_id,)
         ).fetchone()
 
-        branches = conn.execute("""
+        raw_branches = conn.execute("""
             SELECT DISTINCT s.branch
             FROM attendance a
             JOIN students s ON s.id = a.student_id
             WHERE a.event_id = ?
             ORDER BY s.branch
         """, (event_id,)).fetchall()
+        normalized_branches = sorted({
+            normalize_branch(row["branch"])
+            for row in raw_branches
+            if normalize_branch(row["branch"])
+        })
+        branches = [{"branch": branch} for branch in normalized_branches]
 
         years = conn.execute("""
             SELECT DISTINCT s.year
@@ -718,7 +725,7 @@ def scan_image(event_id):
                             "text": (
                                 "Read this college ID card. Return ONLY JSON "
                                 '{"name":"","register_number":"","branch":""}. '
-                                "Copy visible text exactly. Empty string if unreadable."
+                                "Return branch as the branch code only (for example AIML, CSE, ECE, EEE, IT). If the card says B.Tech: AIML, return AIML, not B.Tech: AIML. Empty string if unreadable."
                             )
                         },
                         {
@@ -846,7 +853,7 @@ def scan_image(event_id):
 
         name = str(student.get("name", "")).strip()
         reg = str(student.get("register_number", "")).strip().upper()
-        branch = str(student.get("branch", "")).strip().upper()
+        branch = normalize_branch(student.get("branch", ""))
 
         if not name or not branch:
             raise ValueError(

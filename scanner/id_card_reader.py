@@ -9,6 +9,8 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
+from branch_utils import normalize_branch
+
 
 # --------------------------------------------------
 # 1. CONFIGURATION
@@ -217,7 +219,7 @@ def send_attendance(student):
     register_number = str(
         student.get("register_number", "")
     ).strip().upper()
-    branch = str(student.get("branch", "")).strip().upper()
+    branch = normalize_branch(student.get("branch", ""))
 
     if not name or not register_number or not branch:
         print("Missing student details. Attendance not submitted.")

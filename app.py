@@ -883,7 +883,8 @@ def scan_image(event_id):
             reg,
             name,
             branch,
-            year
+            year,
+            validate_event=False
         )
 
         app.logger.info(
@@ -1032,7 +1033,8 @@ def api_attendance():
         register_number=register_number,
         student_name=student_name,
         branch=branch,
-        year=year
+        year=year,
+        validate_event=False
     )
 
     if result.get("success"):

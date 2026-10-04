@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="{{url_for('static', filename='favicon.ico')}}" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="{{url_for('static', filename='favicon-32.png')}}">
+<link rel="apple-touch-icon" href="{{url_for('static', filename='apple-touch-icon.png')}}">
+<title>Generate Report · {{ event.event_name }}</title>
+  <style>
+    *{box-sizing:border-box}
+    :root{--primary:#1e3a8a;--primary-dark:#172554;--bg:#f5f7fb;--card:#fff;--text:#172033;--muted:#64748b;--border:#e2e8f0}
+    body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+    header{background:linear-gradient(135deg,var(--primary),#2563eb);color:#fff;padding:18px max(20px,calc((100% - 1100px)/2));box-shadow:0 4px 18px #0f172a18}
+    .brand{font-size:18px;font-weight:800}
+    main{max-width:900px;margin:30px auto;padding:0 18px}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:24px;box-shadow:0 8px 30px #0f172a0a;margin-bottom:18px}
+    .event-head{display:flex;justify-content:space-between;gap:18px;align-items:flex-start}
+    h1,h2{margin:0;color:var(--primary-dark)}
+    h1{font-size:24px;line-height:1.2}
+    h2{font-size:18px;margin-bottom:6px}
+    .muted{color:var(--muted)}
+    .details{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:20px}
+    .detail{background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+    .detail span{display:block;color:var(--muted);font-size:12px;margin-bottom:3px}
+    .detail strong{font-size:15px}
+    .filters{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}
+    label{display:block;font-weight:700;margin-bottom:7px}
+    select{width:100%;padding:12px 13px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;font:inherit;color:var(--text);outline:none}
+    select:focus{border-color:#2563eb;box-shadow:0 0 0 3px #2563eb18}
+    .selection{margin-top:16px;padding:12px 14px;border-radius:10px;background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+    .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:11px 16px;border:0;border-radius:10px;text-decoration:none;color:#fff;font-weight:750;cursor:pointer}
+    .pdf{background:#b91c1c}.excel{background:#166534}.csv{background:#0369a1}.back{background:#475569}
+    .btn:hover{filter:brightness(.96)}
+    @media(max-width:650px){
+      main{margin:16px auto;padding:0 12px}
+      .card{padding:18px;border-radius:14px}
+      .event-head{display:block}
+      .details,.filters{grid-template-columns:1fr}
+      .actions{display:grid;grid-template-columns:1fr}
+      .btn{width:100%}
+    }
+  </style>
+</head>
+<body>
+<header><div class="brand">College Event Attendance · Report</div></header>
+<main>
+  <section class="card">
+    <div class="event-head">
+      <div>
+        <h1>{{ event.event_name }}</h1>
+        <div class="muted">Choose a category and generate the report.</div>
+      </div>
+    </div>
+    <div class="details">
+      <div class="detail"><span>Date</span><strong>{{ event.event_date|ddmmyyyy }}</strong></div>
+      <div class="detail"><span>Venue</span><strong>{{ event.venue }}</strong></div>
+      <div class="detail"><span>Report</span><strong>Event details + student list</strong></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Categorize Students</h2>
+    <div class="muted">Select a branch and/or year. The generated report will contain only the matching students after the event details.</div>
+
+    <div class="filters">
+      <div>
+        <label for="branch">Branch</label>
+        <select id="branch">
+          <option value="">All branches</option>
+          {% for b in branches %}<option value="{{ b.branch }}">{{ b.branch }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="year">Year</label>
+        <select id="year">
+          <option value="">All years</option>
+          {% for y in years %}<option value="{{ y.year }}">{{ y.year }} Year</option>{% endfor %}
+        </select>
+      </div>
+    </div>
+
+    <div class="selection" id="selection">All scanned students will be included.</div>
+
+    <div class="actions">
+      <a class="btn pdf" data-type="pdf">Generate PDF</a>
+      <a class="btn excel" data-type="excel">Generate Excel</a>
+      <a class="btn csv" data-type="csv">Generate CSV</a>
+      <a class="btn back" href="{{ url_for('event_attendance', event_id=event.id) }}">Back to Attendance</a>
+    </div>
+  </section>
+</main>
+<script>
+  const branch = document.getElementById('branch');
+  const year = document.getElementById('year');
+  const selection = document.getElementById('selection');
+
+  function update(){
+    const q = new URLSearchParams();
+    const b = branch.value;
+    const y = year.value;
+    if(b) q.set('branch', b);
+    if(y) q.set('year', y);
+
+    document.querySelectorAll('[data-type]').forEach(link => {
+      link.href = `/download-report/{{ event.id }}/${link.dataset.type}` + (q.toString() ? `?${q}` : '');
+    });
+
+    if(!b && !y){
+      selection.textContent = 'All scanned students will be included.';
+    }else{
+      const parts = [];
+      if(b) parts.push(`Branch: ${b}`);
+      if(y) parts.push(`Year: ${y} Year`);
+      selection.textContent = `Category selected · ${parts.join(' · ')}`;
+    }
+  }
+
+  branch.addEventListener('change', update);
+  year.addEventListener('change', update);
+  update();
+</script>
+</body>
+</html>

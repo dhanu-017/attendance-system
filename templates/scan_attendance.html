@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="{{url_for('static', filename='favicon.ico')}}" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="{{url_for('static', filename='favicon-32.png')}}">
+<link rel="apple-touch-icon" href="{{url_for('static', filename='apple-touch-icon.png')}}">
+<title>Live ID Scanner</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5f9;color:#1e293b;font:15px Arial,sans-serif}
+.wrap{max-width:1200px;margin:24px auto;padding:16px}
+.panel{background:#fff;padding:20px;border-radius:14px;box-shadow:0 5px 22px #0f172a12;margin-bottom:18px}
+h1,h2{color:#1e3a8a;margin:0 0 12px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+a,button{border:0;border-radius:8px;padding:11px 16px;text-decoration:none;font-weight:bold;cursor:pointer;background:#2563eb;color:#fff;display:inline-block}
+button:disabled{opacity:.45;cursor:not-allowed}
+.green{background:#16a34a}.red{background:#dc2626}.secondary{background:#475569}
+.muted{color:#64748b;line-height:1.5}
+.scanner-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(300px,.8fr);gap:18px;align-items:stretch}
+.camera-panel,.result-panel{min-width:0}
+.camera-wrap{position:relative;width:100%;overflow:hidden;border-radius:12px;background:#0f172a}
+video{width:100%;aspect-ratio:4/3;max-height:620px;background:#0f172a;border-radius:12px;object-fit:contain;display:block}
+.guide{position:absolute;left:12%;right:12%;top:18%;bottom:18%;border:3px dashed rgba(255,255,255,.8);border-radius:16px;pointer-events:none;box-shadow:0 0 0 9999px rgba(0,0,0,.18)}
+.guide.detected{border-color:#22c55e;box-shadow:0 0 0 9999px rgba(0,0,0,.12),0 0 24px rgba(34,197,94,.65)}
+.guide-text{position:absolute;left:0;right:0;bottom:-34px;text-align:center;color:white;font-weight:bold;text-shadow:0 1px 4px #000}
+.controls{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 0}
+.status{padding:13px;border-radius:9px;background:#eff6ff;border:1px solid #bfdbfe;margin-top:14px;line-height:1.5;min-height:48px}
+.status.success{background:#f0fdf4;border-color:#86efac;color:#166534}
+.status.fail{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+.status.busy{background:#fffbeb;border-color:#fcd34d;color:#92400e}
+.result-card{border:1px solid #e2e8f0;border-radius:12px;padding:16px;min-height:180px;background:#f8fafc}
+.result-title{font-size:13px;color:#64748b;margin-bottom:5px}
+.result-value{font-size:17px;font-weight:700;overflow-wrap:anywhere;margin-bottom:13px}
+.result-empty{color:#64748b;line-height:1.6}
+.toast{position:fixed;right:20px;top:20px;padding:14px 20px;border-radius:9px;background:#166534;color:white;display:none;z-index:20;box-shadow:0 5px 20px #0003;max-width:min(420px,calc(100vw - 40px))}
+.toast.fail{background:#b91c1c}
+.list{overflow:auto}
+table{width:100%;border-collapse:collapse;min-width:620px}
+th,td{text-align:left;padding:10px;border-bottom:1px solid #e2e8f0;white-space:nowrap}
+th{background:#f8fafc;color:#475569;position:sticky;top:0}
+.count{display:inline-block;background:#dbeafe;color:#1d4ed8;border-radius:20px;padding:3px 10px;font-size:14px}
+@media(max-width:760px){
+  .wrap{padding:10px}.scanner-grid{grid-template-columns:1fr}.panel{padding:15px}
+  .top>div:last-child{display:flex;gap:8px;flex-wrap:wrap}
+}
+</style>
+</head>
+<body>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<main class="wrap">
+<header class="panel top">
+  <div>
+    <h1>Live Attendance Scanner</h1>
+    <div><b>{{event.event_name}}</b> · {{event.event_date|ddmmyyyy}} · {{event.venue}}</div>
+    <p class="muted">Open the camera once. When a square-like object is detected, the camera captures it automatically and sends the original camera photo directly to OpenRouter.</p>
+  </div>
+  <div>
+    <a class="secondary" href="{{url_for('dashboard')}}">Dashboard</a>
+    <a class="secondary" href="{{url_for('event_attendance',event_id=event.id)}}">Event attendance</a>
+    <a class="secondary" href="{{url_for('reports',event_id=event.id)}}">Reports</a>
+  </div>
+</header>
+
+<section class="scanner-grid">
+  <div class="panel camera-panel">
+    <h2>Camera</h2>
+    <div class="camera-wrap">
+      <video id="video" autoplay playsinline muted></video>
+      <div id="guide" class="guide">
+        <div class="guide-text">Place the ID card / square inside the frame</div>
+      </div>
+    </div>
+    <canvas id="detectCanvas" hidden></canvas>
+    <div class="controls">
+      <button id="start" class="green">Open Camera</button>
+      <button id="stop" class="red" disabled>Stop Camera</button>
+    </div>
+    <div id="status" class="status" aria-live="polite">Click Open Camera. Scanning starts automatically.</div>
+  </div>
+
+  <aside class="panel result-panel">
+    <h2>Latest scan result</h2>
+    <div id="result" class="result-card">
+      <div class="result-empty">Student details and scan status will appear here automatically.</div>
+    </div>
+    <p class="muted">No Scan ID button is required. Keep the ID card / square inside the guide. Detection runs continuously and captures automatically.</p>
+  </aside>
+</section>
+
+<section class="panel">
+  <h2>Scanned students <span class="count" id="count">{{attendance|length}}</span></h2>
+  <div class="list">
+    <table>
+      <thead><tr><th>Register No.</th><th>Name</th><th>Branch</th><th>Year</th><th>Time</th></tr></thead>
+      <tbody id="students">
+      {% for s in attendance %}
+        <tr><td>{{s.register_number}}</td><td>{{s.student_name}}</td><td>{{s.branch}}</td><td>{{s.year}}</td><td>{{s.check_in_time}}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+</main>
+
+<!-- OpenCV is used only for rectangle detection. The detected image is NOT sent.
+     The actual capture sent to OpenRouter comes directly from the native 640x480 camera video frame. -->
+<script defer src="https://docs.opencv.org/4.x/opencv.js"></script>
+<script>
+const video=document.getElementById('video');
+const detectCanvas=document.getElementById('detectCanvas');
+const start=document.getElementById('start');
+const stop=document.getElementById('stop');
+const guide=document.getElementById('guide');
+const statusBox=document.getElementById('status');
+const toast=document.getElementById('toast');
+const resultBox=document.getElementById('result');
+
+let stream=null;
+let track=null;
+let detecting=false;
+let busy=false;
+let stableDetections=0;
+let waitForCardRemoval=false;
+let toastTimer=null;
+let lastDetectionTime=0;
+
+// Scan feedback audio. The AudioContext is created/resumed from the
+// user-triggered Open Camera action so browsers allow playback.
+let scanAudioContext=null;
+
+function prepareScanAudio(){
+  try{
+    if(!scanAudioContext){
+      const AudioCtx=window.AudioContext || window.webkitAudioContext;
+      if(!AudioCtx) return;
+      scanAudioContext=new AudioCtx();
+    }
+    if(scanAudioContext.state==='suspended') scanAudioContext.resume();
+  }catch(error){
+    console.warn('Scan audio unavailable:',error);
+  }
+}
+
+function playTone(frequency,startTime,duration,type='sine',volume=0.055){
+  if(!scanAudioContext) return;
+  const oscillator=scanAudioContext.createOscillator();
+  const gain=scanAudioContext.createGain();
+  oscillator.type=type;
+  oscillator.frequency.setValueAtTime(frequency,startTime);
+  gain.gain.setValueAtTime(0.0001,startTime);
+  gain.gain.exponentialRampToValueAtTime(volume,startTime+0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001,startTime+duration);
+  oscillator.connect(gain);
+  gain.connect(scanAudioContext.destination);
+  oscillator.start(startTime);
+  oscillator.stop(startTime+duration+0.02);
+}
+
+function playScanSuccessSound(){
+  try{
+    prepareScanAudio();
+    if(!scanAudioContext) return;
+    const now=scanAudioContext.currentTime;
+    playTone(660,now,0.11,'sine',0.055);
+    playTone(880,now+0.09,0.16,'sine',0.065);
+  }catch(error){
+    console.warn('Success sound failed:',error);
+  }
+}
+
+function playScanFailureSound(){
+  try{
+    prepareScanAudio();
+    if(!scanAudioContext) return;
+    const now=scanAudioContext.currentTime;
+    playTone(240,now,0.14,'square',0.035);
+    playTone(180,now+0.12,0.18,'square',0.03);
+  }catch(error){
+    console.warn('Failure sound failed:',error);
+  }
+}
+
+function notify(message,ok){
+  toast.textContent=message;
+  toast.className='toast '+(ok?'':'fail');
+  toast.style.display='block';
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>toast.style.display='none',3500);
+}
+function setStatus(message,type=''){
+  statusBox.className='status '+type;
+  statusBox.textContent=message;
+}
+function showResult(student){
+  resultBox.replaceChildren();
+  [
+    ['Name',student.name],
+    ['Register number',student.register_number],
+    ['Branch',student.branch],
+    ['Year','Year '+student.year]
+  ].forEach(([label,value])=>{
+    const l=document.createElement('div');l.className='result-title';l.textContent=label;
+    const v=document.createElement('div');v.className='result-value';v.textContent=value??'';
+    resultBox.append(l,v);
+  });
+}
+function addStudent(student){
+  const row=document.createElement('tr');
+  [student.register_number,student.name,student.branch,student.year,new Date().toLocaleString()]
+    .forEach(value=>{const cell=document.createElement('td');cell.textContent=value??'';row.appendChild(cell)});
+  document.getElementById('students').prepend(row);
+  document.getElementById('count').textContent=
+    String(Number(document.getElementById('count').textContent)+1);
+}
+
+async function waitForOpenCV(timeout=15000){
+  const started=Date.now();
+  while(Date.now()-started<timeout){
+    if(typeof cv!=='undefined' && cv && typeof cv.Mat==='function' &&
+       typeof cv.imread==='function' && typeof cv.findContours==='function'){
+      return true;
+    }
+    await new Promise(r=>setTimeout(r,100));
+  }
+  return false;
+}
+
+function detectCardRectangle(){
+  if(!stream || !video.videoWidth || !video.videoHeight ||
+     typeof cv==='undefined' || !cv.Mat) return false;
+
+  // Fast detector based directly on the supplied OpenCV scanner:
+  // 480x360 processing -> grayscale -> blur -> Canny -> external contours
+  // -> convex 4-point quadrilateral. We accept both square-like objects
+  // and normal ID-card rectangles (landscape or portrait).
+  const w=480, h=360;
+  detectCanvas.width=w;
+  detectCanvas.height=h;
+
+  const ctx=detectCanvas.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(video,0,0,w,h);
+
+  let frame=null, gray=null, blurred=null, edges=null;
+  let contours=null, hierarchy=null;
+
+  try{
+    frame=cv.imread(detectCanvas);
+    gray=new cv.Mat();
+    blurred=new cv.Mat();
+    edges=new cv.Mat();
+    contours=new cv.MatVector();
+    hierarchy=new cv.Mat();
+
+    cv.cvtColor(frame,gray,cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray,blurred,new cv.Size(3,3),0,0,cv.BORDER_DEFAULT);
+    cv.Canny(blurred,edges,40,120);
+
+    cv.findContours(
+      edges, contours, hierarchy,
+      cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE
+    );
+
+    let bestArea=0;
+    let found=false;
+
+    for(let i=0;i<contours.size();i++){
+      const contour=contours.get(i);
+      const area=Math.abs(cv.contourArea(contour));
+
+      // Ignore tiny edge fragments.
+      if(area < 1200){
+        contour.delete();
+        continue;
+      }
+
+      const perimeter=cv.arcLength(contour,true);
+      const approx=new cv.Mat();
+
+      cv.approxPolyDP(contour,approx,0.04*perimeter,true);
+
+      if(approx.rows===4 && cv.isContourConvex(approx)){
+        const rect=cv.boundingRect(approx);
+        const rw=rect.width, rh=rect.height;
+        const ratio=rw/Math.max(1,rh);
+
+        // Square: 0.85-1.15 (original requested behavior).
+        // ID card: accept normal card proportions in either orientation.
+        const squareLike=ratio>=0.85 && ratio<=1.15;
+        const idLandscape=ratio>=1.20 && ratio<=1.95;
+        const idPortrait=ratio>=0.52 && ratio<=0.83;
+
+        // Require a reasonably large object in the 480x360 processing frame.
+        const largeEnough=(rw*rh)>=3500;
+
+        if(largeEnough && (squareLike || idLandscape || idPortrait)){
+          if(rw*rh > bestArea){
+            bestArea=rw*rh;
+            found=true;
+          }
+        }
+      }
+
+      approx.delete();
+      contour.delete();
+    }
+
+    return found;
+  }catch(error){
+    console.warn('Fast card detection error:',error);
+    return false;
+  }finally{
+    [frame,gray,blurred,edges,contours,hierarchy].forEach(m=>{
+      if(m) try{m.delete()}catch(e){}
+    });
+  }
+}
+
+async function captureOriginalPhoto(){
+  if(!track) throw new Error('Camera track is unavailable.');
+  if(!video.videoWidth || !video.videoHeight) {
+    throw new Error('Camera frame is unavailable.');
+  }
+
+  // SPEED MODE:
+  // The camera stream itself is requested at 640x480. We capture that exact
+  // video frame at its native stream dimensions: no resizing, cropping,
+  // filtering, or ImageCapture high-resolution conversion.
+  const canvas=document.createElement('canvas');
+  canvas.width=video.videoWidth;
+  canvas.height=video.videoHeight;
+  const ctx=canvas.getContext('2d',{alpha:false,willReadFrequently:false});
+  ctx.drawImage(video,0,0,video.videoWidth,video.videoHeight);
+
+  const blob=await new Promise(resolve =>
+    canvas.toBlob(resolve,'image/jpeg',0.90)
+  );
+  if(!blob) throw new Error('Could not capture the camera frame.');
+  return blob;
+}
+
+async function sendScan(){
+  if(!stream || busy) return;
+  busy=true;
+  setStatus('Card detected. Capturing original camera photo…','busy');
+  guide.classList.add('detected');
+
+  try{
+    const blob=await captureOriginalPhoto();
+    setStatus('Sending the captured image directly to OpenRouter…','busy');
+
+    const response=await fetch('{{url_for("scan_image",event_id=event.id)}}',{
+      method:'POST',
+      headers:{'Content-Type':blob.type || 'image/jpeg','X-CSRFToken':'{{ csrf_token() }}'},
+      body:blob
+    });
+    const data=await response.json();
+
+    if(!response.ok || !data.success) throw new Error(data.message||'Scan failed.');
+
+    playScanSuccessSound();
+    showResult(data.student);
+    addStudent(data.student);
+    setStatus('Scan successful: '+data.student.name+'. Waiting for the next card…','success');
+    notify('Scan successful: '+data.student.name,true);
+    waitForCardRemoval=true;
+  }catch(error){
+    playScanFailureSound();
+    setStatus(error.message,'fail');
+    resultBox.innerHTML='<div class="result-empty">Scan failed. '+escapeHtml(error.message)+'</div>';
+    notify(error.message,false);
+    // Allow another attempt after a short delay.
+    setTimeout(()=>{waitForCardRemoval=false;stableDetections=0},1500);
+  }finally{
+    busy=false;
+    guide.classList.remove('detected');
+  }
+}
+
+async function detectionLoop(){
+  if(!detecting) return;
+
+  const now=performance.now();
+  if(now-lastDetectionTime<33){
+    requestAnimationFrame(detectionLoop);
+    return;
+  }
+  lastDetectionTime=now;
+
+  const detected=detectCardRectangle();
+
+  if(detected){
+    stableDetections=Math.min(stableDetections+1,20);
+  }else{
+    stableDetections=0;
+    if(waitForCardRemoval) waitForCardRemoval=false;
+  }
+
+  if(detected && stableDetections>=1 && !busy && !waitForCardRemoval){
+    stableDetections=0;
+    await sendScan();
+  }
+
+  requestAnimationFrame(detectionLoop);
+}
+
+start.onclick=async()=>{
+  try{
+    prepareScanAudio();
+    if(!navigator.mediaDevices?.getUserMedia){
+      throw new Error('Camera is unavailable. Open this page using localhost or HTTPS.');
+    }
+
+    stream=await navigator.mediaDevices.getUserMedia({
+      video:{
+        facingMode:{ideal:'environment'},
+        width:{ideal:640,max:640},
+        height:{ideal:480,max:480},
+        frameRate:{ideal:30,max:30}
+      },
+      audio:false
+    });
+
+    track=stream.getVideoTracks()[0];
+    video.srcObject=stream;
+    await video.play();
+
+    start.disabled=true;
+    stop.disabled=false;
+    setStatus('Camera ready. Looking automatically for an ID card…','success');
+
+    const opencvReady=await waitForOpenCV();
+    if(!opencvReady){
+      throw new Error('The card detector could not be loaded. Check your internet connection and reload.');
+    }
+
+    detecting=true;
+    stableDetections=0;
+    waitForCardRemoval=false;
+    requestAnimationFrame(detectionLoop);
+  }catch(error){
+    stopCamera();
+    setStatus('Camera setup failed: '+error.message,'fail');
+    notify('Camera setup failed: '+error.message,false);
+  }
+};
+
+function stopCamera(){
+  detecting=false;
+  stableDetections=0;
+  busy=false;
+  waitForCardRemoval=false;
+  guide.classList.remove('detected');
+  if(stream) stream.getTracks().forEach(t=>t.stop());
+  stream=null;
+  track=null;
+  video.srcObject=null;
+  start.disabled=false;
+  stop.disabled=true;
+}
+
+stop.onclick=()=>{
+  stopCamera();
+  setStatus('Camera stopped. Click Open Camera to start again.');
+};
+
+function escapeHtml(value){
+  return String(value).replace(/[&<>"']/g,char=>({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[char]));
+}
+</script>
+</body>
+</html>

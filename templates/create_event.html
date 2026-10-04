@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="{{url_for('static', filename='favicon.ico')}}" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="{{url_for('static', filename='favicon-32.png')}}">
+<link rel="apple-touch-icon" href="{{url_for('static', filename='apple-touch-icon.png')}}">
+<title>Create Event · College Attendance</title>
+<style>
+*{box-sizing:border-box}:root{--p:#1e3a8a;--bg:#f5f7fb;--text:#172033;--muted:#64748b;--border:#cbd5e1}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+header{background:linear-gradient(135deg,#1e3a8a,#2563eb);color:#fff;padding:17px max(20px,calc((100% - 700px)/2));font-weight:800}
+main{max-width:700px;margin:28px auto;padding:0 14px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:18px;padding:25px;box-shadow:0 8px 28px #0f172a0a}
+h1{margin:0;color:#172554;font-size:24px}.sub{color:var(--muted);margin:5px 0 22px}
+label{display:block;font-weight:750;margin:16px 0 7px}input,select{width:100%;padding:12px 13px;border:1px solid var(--border);border-radius:10px;background:#fff;font:inherit;color:var(--text)}input:focus,select:focus{outline:none;border-color:#2563eb;box-shadow:0 0 0 3px #2563eb18}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:24px}.btn{display:flex;align-items:center;justify-content:center;padding:12px;border:0;border-radius:10px;color:#fff;text-decoration:none;font-weight:750;cursor:pointer}.create{background:#16a34a}.back{background:#475569}
+.message{margin-bottom:15px;padding:11px 13px;border-radius:10px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+@media(max-width:500px){main{margin:15px auto;padding:0 10px}.card{padding:18px}.actions{grid-template-columns:1fr}}
+</style></head>
+<body><header>College Event Attendance</header>
+<main><section class="card"><h1>Create New Event</h1><div class="sub">Add the event details to start recording attendance.</div>
+{% with messages=get_flashed_messages() %}{% for message in messages %}<div class="message">{{message}}</div>{% endfor %}{% endwith %}
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<label for="event-name">Event Name</label><input id="event-name" name="event_name" required placeholder="Enter event name">
+<label for="type">Event Type</label><select name="event_type" id="type" required><option>Workshops</option><option>Guest Lecture</option><option>Cultural</option><option>CCA</option><option>AWAAZ</option><option>NCC</option><option>NSS</option><option>Other</option></select>
+<input id="custom" name="custom_event_type" placeholder="Enter event type" style="display:none;margin-top:10px">
+<label for="event-date">Event Date</label><input id="event-date" type="date" name="event_date" required>
+<label for="venue">Place / Venue</label><input id="venue" name="venue" required placeholder="Enter venue">
+<div class="actions"><button class="btn create" type="submit">Create Event</button><a class="btn back" href="{{url_for('dashboard')}}">Back</a></div>
+</form></section></main>
+<script>
+const type=document.getElementById('type'),custom=document.getElementById('custom');
+function toggle(){const other=type.value==='Other';custom.style.display=other?'block':'none';custom.required=other}
+type.addEventListener('change',toggle);toggle();
+</script></body></html>

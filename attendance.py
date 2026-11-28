@@ -1,3 +1,4 @@
+
 from database import get_db_connection
 from branch_utils import normalize_branch
 
@@ -57,17 +58,19 @@ def mark_attendance(
                 "message": "Invalid student year."
             }
 
-        # One PostgreSQL round trip handles both new and existing students.
-        # This replaces the old SELECT -> UPDATE/INSERT sequence.
+        # Insert or update legacy student records.
+        # Match the conditional unique index in Neon PostgreSQL.
         student_result = conn.execute("""
             INSERT INTO students (
                 register_number,
                 student_name,
                 branch,
-                year
+                year,
+                owner_id
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, NULL)
             ON CONFLICT (register_number)
+            WHERE owner_id IS NULL
             DO UPDATE SET
                 student_name = EXCLUDED.student_name,
                 branch = EXCLUDED.branch,
@@ -85,8 +88,7 @@ def mark_attendance(
 
         student_id = student_result["id"]
 
-        # The UNIQUE(student_id, event_id) constraint handles duplicates
-        # atomically. No separate SELECT is needed.
+        # Prevent duplicate attendance for the same event.
         attendance_result = conn.execute("""
             INSERT INTO attendance (student_id, event_id)
             VALUES (?, ?)
@@ -145,6 +147,7 @@ def get_event_attendance(event_id):
             WHERE a.event_id = ?
             ORDER BY a.check_in_time DESC
         """, (event_id,)).fetchall()
+
     finally:
         conn.close()
 
@@ -164,7 +167,6 @@ def get_attendance_count(event_id):
         """, (event_id,)).fetchone()
 
         return result["total"]
-
 
     finally:
         conn.close()
@@ -188,6 +190,7 @@ def get_branch_wise_attendance(event_id):
             GROUP BY s.branch
             ORDER BY s.branch
         """, (event_id,)).fetchall()
+
     finally:
         conn.close()
 
@@ -210,6 +213,7 @@ def get_year_wise_attendance(event_id):
             GROUP BY s.year
             ORDER BY s.year
         """, (event_id,)).fetchall()
+
     finally:
         conn.close()
 

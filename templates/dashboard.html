@@ -23,7 +23,7 @@ h1,h2,h3{margin:0;color:var(--p)}h1{font-size:25px}.sub{color:var(--muted);margi
 </style>
 </head>
 <body>
-<header><div class="brand">College Event Attendance</div><a class="logout" href="{{url_for('logout')}}">Logout</a></header>
+<header><div class="brand">College Event Attendance · {{session.username}}</div><a class="logout" href="{{url_for('logout')}}">Logout</a></header>
 <main>
 <div class="top"><div><h1>Admin Dashboard</h1><div class="sub">Manage events and attendance reports</div></div><a class="btn create" href="{{url_for('create_event')}}">+ Create New Event</a></div>
 {% with messages=get_flashed_messages() %}{% if messages %}<div class="messages">{% for message in messages %}<div class="message">{{message}}</div>{% endfor %}</div>{% endif %}{% endwith %}

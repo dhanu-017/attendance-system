@@ -18,6 +18,7 @@ from flask import (
     session, flash, send_file, abort, jsonify
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from database import init_db, get_db_connection
 from attendance import mark_attendance, get_event_attendance
@@ -52,7 +53,12 @@ SECRET_KEY = os.getenv("FLASK_SECRET_KEY")
 if not SECRET_KEY:
     raise RuntimeError("FLASK_SECRET_KEY is not configured.")
 app.secret_key = SECRET_KEY
-app.config["SESSION_COOKIE_SECURE"] = os.getenv("APP_ENV", "development").lower() == "production"
+APP_URL = os.getenv("APP_URL", "").rstrip("/")
+app.config["SESSION_COOKIE_SECURE"] = (
+    os.getenv("APP_ENV", "development").lower() == "production"
+    and APP_URL.startswith("https://")
+    and "your-domain.example" not in APP_URL
+)
 
 @app.template_filter("ddmmyyyy")
 def ddmmyyyy(value):
@@ -75,7 +81,6 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 if not ADMIN_USERNAME or not ADMIN_PASSWORD:
     raise RuntimeError("ADMIN_USERNAME and ADMIN_PASSWORD must be configured.")
 
-APP_URL = os.getenv("APP_URL", "").rstrip("/")
 
 # --------------------------------------------------
 # 2. SCANNER PROCESS MANAGEMENT
@@ -85,6 +90,7 @@ camera_process = None
 reader_process = None
 scanner_event_id = None
 scanner_lock = threading.Lock()
+scanner_tokens = {}
 
 # Reuse the HTTPS connection to OpenRouter between scans. This avoids a
 # repeated TCP/TLS setup for every ID while keeping the model/request payload
@@ -126,6 +132,7 @@ def stop_scanner_processes():
         camera_process = None
         reader_process = None
         scanner_event_id = None
+        scanner_tokens.clear()
 
 
 def start_scanner_processes(event_id):
@@ -156,6 +163,9 @@ def start_scanner_processes(event_id):
         reader_env.setdefault(
             "FLASK_URL", "http://127.0.0.1:5000"
         )
+        scanner_token = os.urandom(32).hex()
+        reader_env["SCANNER_TOKEN"] = scanner_token
+        scanner_tokens[event_id] = scanner_token
 
         try:
             camera_process = subprocess.Popen(
@@ -174,6 +184,7 @@ def start_scanner_processes(event_id):
 
         except Exception as error:
             app.logger.exception("Could not start scanner.")
+            scanner_tokens.pop(event_id, None)
 
             for process in (reader_process, camera_process):
                 if process is not None and process.poll() is None:
@@ -210,6 +221,15 @@ def inject_security_helpers():
 @app.before_request
 def protect_requests():
     if request.method in CSRF_UNSAFE_METHODS and request.endpoint not in CSRF_EXEMPT_PATHS:
+        if request.endpoint == "api_attendance":
+            try:
+                payload = request.get_json(silent=True) or {}
+                event_id = int(payload.get("event_id"))
+                token = request.headers.get("X-Scanner-Token", "")
+                if hmac.compare_digest(scanner_tokens.get(event_id, ""), token):
+                    return None
+            except (TypeError, ValueError):
+                pass
         expected = session.get("csrf_token")
         provided = request.form.get("csrf_token") or request.headers.get("X-CSRFToken")
         if not expected or not provided or not hmac.compare_digest(expected, provided):
@@ -251,11 +271,68 @@ def healthz():
 def login_required(route):
     @wraps(route)
     def wrapper(*args, **kwargs):
-        if not session.get("admin_logged_in"):
+        if not session.get("user_id"):
             flash("Please log in first.")
             return redirect(url_for("login"))
+        if session.get("role") == "user":
+            conn = get_db_connection()
+            try:
+                account = conn.execute(
+                    "SELECT is_active FROM users WHERE id = ? AND role = 'user'",
+                    (session["user_id"],),
+                ).fetchone()
+            finally:
+                conn.close()
+            if account is None or not account["is_active"]:
+                session.clear()
+                flash("Your account is inactive.")
+                return redirect(url_for("login"))
         return route(*args, **kwargs)
     return wrapper
+
+
+def admin_required(route):
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        if not session.get("user_id"):
+            flash("Please log in first.")
+            return redirect(url_for("login"))
+        if session.get("role") != "super_admin":
+            abort(403)
+        return route(*args, **kwargs)
+    return wrapper
+
+
+def user_required(route):
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        if not session.get("user_id"):
+            flash("Please log in first.")
+            return redirect(url_for("login"))
+        if session.get("role") != "user":
+            abort(403)
+        return route(*args, **kwargs)
+    return wrapper
+
+
+def is_super_admin():
+    return session.get("role") == "super_admin"
+
+
+def get_authenticated_user_id():
+    return session.get("user_id")
+
+
+def get_owned_event(event_id, conn):
+    if is_super_admin():
+        return conn.execute(
+            "SELECT * FROM events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+    return conn.execute(
+        "SELECT * FROM events WHERE id = ? AND owner_id = ?",
+        (event_id, get_authenticated_user_id()),
+    ).fetchone()
 
 
 # --------------------------------------------------
@@ -264,7 +341,7 @@ def login_required(route):
 
 @app.route("/")
 def index():
-    if session.get("admin_logged_in"):
+    if session.get("user_id"):
         return redirect(url_for("dashboard"))
     return redirect(url_for("login"))
 
@@ -277,7 +354,44 @@ def login():
 
         if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
             session.clear()
-            session["admin_logged_in"] = True
+            conn = get_db_connection()
+            try:
+                super_admin = conn.execute(
+                    "SELECT id, username FROM users WHERE username = ? AND role = 'super_admin'",
+                    (ADMIN_USERNAME,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if super_admin is None:
+                flash("Super Admin account is not initialized.")
+                return render_template("login.html")
+            session["user_id"] = super_admin["id"]
+            session["username"] = super_admin["username"]
+            session["role"] = "super_admin"
+            session["csrf_token"] = os.urandom(32).hex()
+            session.permanent = True
+            flash("Login successful.")
+            return redirect(url_for("dashboard"))
+
+        conn = get_db_connection()
+        try:
+            user = conn.execute(
+                "SELECT id, username, password_hash, is_active, role FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        if (
+            user
+            and user["role"] == "user"
+            and user["is_active"]
+            and check_password_hash(user["password_hash"], password)
+        ):
+            session.clear()
+            session["user_id"] = user["id"]
+            session["username"] = user["username"]
+            session["role"] = "user"
             session["csrf_token"] = os.urandom(32).hex()
             session.permanent = True
             flash("Login successful.")
@@ -290,7 +404,7 @@ def login():
 
 @app.route("/logout")
 def logout():
-    if session.get("admin_logged_in"):
+    if session.get("user_id"):
         stop_scanner_processes()
 
     session.clear()
@@ -305,6 +419,9 @@ def logout():
 @app.route("/dashboard")
 @login_required
 def dashboard():
+    if is_super_admin():
+        return redirect(url_for("admin_dashboard"))
+
     conn = get_db_connection()
     try:
         events = conn.execute("""
@@ -317,13 +434,234 @@ def dashboard():
                 COUNT(DISTINCT a.student_id) AS total_attendees
             FROM events e
             LEFT JOIN attendance a ON e.id = a.event_id
+            WHERE e.owner_id = ?
             GROUP BY e.id
             ORDER BY e.id DESC
-        """).fetchall()
+        """, (get_authenticated_user_id(),)).fetchall()
     finally:
         conn.close()
 
     return render_template("dashboard.html", events=events)
+
+
+# --------------------------------------------------
+# USER MANAGEMENT (SUPER ADMIN)
+# --------------------------------------------------
+
+@app.route("/admin")
+@admin_required
+def admin_dashboard():
+    conn = get_db_connection()
+    try:
+        users = conn.execute("""
+            SELECT
+                u.id,
+                u.username,
+                u.is_active,
+                u.created_at,
+                COUNT(DISTINCT e.id) AS event_count,
+                COUNT(DISTINCT a.id) AS attendance_count
+            FROM users u
+            LEFT JOIN events e ON e.owner_id = u.id
+            LEFT JOIN attendance a ON a.event_id = e.id
+            WHERE u.role = 'user'
+            GROUP BY u.id, u.username, u.is_active, u.created_at
+            ORDER BY u.created_at DESC
+        """).fetchall()
+
+        overall = conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM users WHERE role = 'user') AS total_users,
+                (SELECT COUNT(*) FROM users WHERE role = 'user' AND is_active) AS active_users,
+                (SELECT COUNT(*) FROM users WHERE role = 'user' AND NOT is_active) AS inactive_users,
+                (SELECT COUNT(*) FROM events) AS total_events,
+                (SELECT COUNT(*) FROM students) AS total_students,
+                (SELECT COUNT(*) FROM attendance) AS total_attendance
+        """).fetchone()
+    finally:
+        conn.close()
+
+    return render_template(
+        "admin_dashboard.html",
+        users=users,
+        overall=overall,
+    )
+
+
+@app.route("/admin/users/create", methods=["POST"])
+@admin_required
+def create_user():
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+
+    if not username or not password:
+        flash("Username and password are required.")
+        return redirect(url_for("admin_dashboard"))
+    if len(password) < 8:
+        flash("Password must be at least 8 characters.")
+        return redirect(url_for("admin_dashboard"))
+
+    conn = get_db_connection()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?)",
+            (username,),
+        ).fetchone()
+        if existing:
+            flash("A user with that username already exists.")
+            return redirect(url_for("admin_dashboard"))
+
+        conn.execute("""
+            INSERT INTO users (username, email, password_hash, is_active, role)
+            VALUES (?, ?, ?, TRUE, 'user')
+        """, (
+            username,
+            f"{username.lower()}@local.invalid",
+            generate_password_hash(password),
+        ))
+        conn.commit()
+        flash("User account created.")
+    except Exception:
+        conn.rollback()
+        app.logger.exception("User creation failed.")
+        flash("Could not create the user account.")
+    finally:
+        conn.close()
+
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/users/<int:user_id>")
+@admin_required
+def user_detail(user_id):
+    conn = get_db_connection()
+    try:
+        user = conn.execute(
+            "SELECT * FROM users WHERE id = ? AND role = 'user'",
+            (user_id,),
+        ).fetchone()
+        if user is None:
+            abort(404)
+
+        events = conn.execute("""
+            SELECT e.*, COUNT(DISTINCT a.id) AS attendance_count
+            FROM events e
+            LEFT JOIN attendance a ON a.event_id = e.id
+            WHERE e.owner_id = ?
+            GROUP BY e.id
+            ORDER BY e.id DESC
+        """, (user_id,)).fetchall()
+
+        stats = conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM events WHERE owner_id = ?) AS event_count,
+                (SELECT COUNT(*) FROM students WHERE owner_id = ?) AS student_count,
+                (SELECT COUNT(*)
+                 FROM attendance a
+                 JOIN events e ON e.id = a.event_id
+                 WHERE e.owner_id = ?) AS attendance_count
+        """, (user_id, user_id, user_id)).fetchone()
+
+        attendance = conn.execute("""
+            SELECT e.event_name, s.register_number, s.student_name,
+                   s.branch, s.year, a.check_in_time
+            FROM attendance a
+            JOIN events e ON e.id = a.event_id
+            JOIN students s ON s.id = a.student_id
+            WHERE e.owner_id = ?
+            ORDER BY a.check_in_time DESC
+            LIMIT 500
+        """, (user_id,)).fetchall()
+    finally:
+        conn.close()
+
+    return render_template(
+        "admin_user_detail.html",
+        user=user,
+        events=events,
+        stats=stats,
+        attendance=attendance,
+    )
+
+
+@app.route("/admin/users/<int:user_id>/edit", methods=["POST"])
+@admin_required
+def edit_user(user_id):
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    is_active = request.form.get("is_active") == "on"
+
+    if not username:
+        flash("Username is required.")
+        return redirect(url_for("user_detail", user_id=user_id))
+
+    conn = get_db_connection()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id <> ?",
+            (username, user_id),
+        ).fetchone()
+        if existing:
+            flash("A user with that username already exists.")
+            return redirect(url_for("user_detail", user_id=user_id))
+
+        if password:
+            if len(password) < 8:
+                flash("Password must be at least 8 characters.")
+                return redirect(url_for("user_detail", user_id=user_id))
+            conn.execute("""
+                UPDATE users
+                SET username = ?, password_hash = ?, is_active = ?
+                WHERE id = ? AND role = 'user'
+            """, (username, generate_password_hash(password), is_active, user_id))
+        else:
+            conn.execute("""
+                UPDATE users
+                SET username = ?, is_active = ?
+                WHERE id = ? AND role = 'user'
+            """, (username, is_active, user_id))
+        conn.commit()
+        flash("User account updated.")
+    except Exception:
+        conn.rollback()
+        app.logger.exception("User update failed.")
+        flash("Could not update the user account.")
+    finally:
+        conn.close()
+
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/users/<int:user_id>/delete", methods=["POST"])
+@admin_required
+def delete_user(user_id):
+    conn = get_db_connection()
+    try:
+        user = conn.execute(
+            "SELECT id FROM users WHERE id = ? AND role = 'user'",
+            (user_id,),
+        ).fetchone()
+        if user is None:
+            abort(404)
+
+        conn.execute("""
+            DELETE FROM attendance
+            WHERE event_id IN (SELECT id FROM events WHERE owner_id = ?)
+               OR student_id IN (SELECT id FROM students WHERE owner_id = ?)
+        """, (user_id, user_id))
+        conn.execute("DELETE FROM events WHERE owner_id = ?", (user_id,))
+        conn.execute("DELETE FROM students WHERE owner_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ? AND role = 'user'", (user_id,))
+        conn.commit()
+        flash("User account and owned data deleted.")
+    except Exception:
+        conn.rollback()
+        app.logger.exception("User deletion failed.")
+        flash("Could not delete the user account.")
+    finally:
+        conn.close()
+
+    return redirect(url_for("admin_dashboard"))
 
 
 # --------------------------------------------------
@@ -361,10 +699,11 @@ def create_event():
         try:
             conn.execute("""
                 INSERT INTO events
-                    (event_name, event_type, event_date, venue, status)
-                VALUES (?, ?, ?, ?, ?)
+                    (event_name, event_type, event_date, venue, status, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?)
             """, (
-                event_name, event_type, event_date, venue, "active"
+                event_name, event_type, event_date, venue, "active",
+                get_authenticated_user_id()
             ))
             conn.commit()
             flash("Event created successfully.")
@@ -389,9 +728,7 @@ def create_event():
 def event_attendance(event_id):
     conn = get_db_connection()
     try:
-        event = conn.execute(
-            "SELECT * FROM events WHERE id = ?", (event_id,)
-        ).fetchone()
+        event = get_owned_event(event_id, conn)
 
         if event is None:
             abort(404)
@@ -427,9 +764,7 @@ def event_attendance(event_id):
 def scan_attendance(event_id):
     conn = get_db_connection()
     try:
-        event = conn.execute(
-            "SELECT * FROM events WHERE id = ?", (event_id,)
-        ).fetchone()
+        event = get_owned_event(event_id, conn)
     finally:
         conn.close()
 
@@ -458,10 +793,7 @@ def scan_attendance(event_id):
 def start_scanner(event_id):
     conn = get_db_connection()
     try:
-        event = conn.execute(
-            "SELECT id, status FROM events WHERE id = ?",
-            (event_id,)
-        ).fetchone()
+        event = get_owned_event(event_id, conn)
     finally:
         conn.close()
 
@@ -489,6 +821,14 @@ def start_scanner(event_id):
 @app.route("/stop-scanner/<int:event_id>", methods=["POST"])
 @login_required
 def stop_scanner(event_id):
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+    finally:
+        conn.close()
+    if event is None:
+        abort(404)
+
     if scanner_event_id == event_id:
         stop_scanner_processes()
         flash("Camera and ID card reader stopped.")
@@ -507,9 +847,7 @@ def stop_scanner(event_id):
 def reports(event_id):
     conn = get_db_connection()
     try:
-        event = conn.execute(
-            "SELECT * FROM events WHERE id = ?", (event_id,)
-        ).fetchone()
+        event = get_owned_event(event_id, conn)
 
         raw_branches = conn.execute("""
             SELECT DISTINCT s.branch
@@ -552,6 +890,14 @@ def download_report(event_id, report_type):
     if report_type not in {"csv", "excel", "pdf"}:
         abort(404)
 
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+    finally:
+        conn.close()
+    if event is None:
+        abort(404)
+
     branch = request.args.get("branch", "").strip()
     year = request.args.get("year", "").strip()
 
@@ -565,7 +911,9 @@ def download_report(event_id, report_type):
             event_id,
             report_type,
             branch or None,
-            int(year) if year else None
+            int(year) if year else None,
+            None if is_super_admin() else get_authenticated_user_id(),
+            is_super_admin(),
         )
 
         return send_file(
@@ -584,6 +932,14 @@ def download_report(event_id, report_type):
 @app.route("/delete-event/<int:event_id>", methods=["POST"])
 @login_required
 def delete_event(event_id):
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+    finally:
+        conn.close()
+    if event is None:
+        abort(404)
+
     if scanner_event_id == event_id:
         stop_scanner_processes()
 
@@ -615,14 +971,20 @@ def delete_event(event_id):
 def delete_attendance(event_id, register_number):
     conn = get_db_connection()
     try:
+        event = get_owned_event(event_id, conn)
+        if event is None:
+            abort(404)
         conn.execute("""
             DELETE FROM attendance
             WHERE event_id = ?
               AND student_id = (
                   SELECT id FROM students
                   WHERE register_number = ?
+                    AND owner_id = (
+                        SELECT owner_id FROM events WHERE id = ?
+                    )
               )
-        """, (event_id, register_number))
+        """, (event_id, register_number, event_id))
         conn.commit()
         flash("Student attendance removed from this event.")
     except Exception:
@@ -661,10 +1023,7 @@ def scan_image(event_id):
 
     conn = get_db_connection()
     try:
-        event = conn.execute(
-            "SELECT id, status FROM events WHERE id = ?",
-            (event_id,)
-        ).fetchone()
+        event = get_owned_event(event_id, conn)
     finally:
         conn.close()
 
@@ -884,7 +1243,8 @@ def scan_image(event_id):
             name,
             branch,
             year,
-            validate_event=False
+            validate_event=False,
+            owner_id=None if is_super_admin() else get_authenticated_user_id()
         )
 
         app.logger.info(
@@ -958,7 +1318,6 @@ def scan_image(event_id):
 # --------------------------------------------------
 
 @app.route("/api/attendance", methods=["POST"])
-@login_required
 def api_attendance():
     data = request.get_json(silent=True)
 
@@ -987,12 +1346,24 @@ def api_attendance():
             message="Invalid event ID."
         ), 400
 
+    internal_token = request.headers.get("X-Scanner-Token", "")
+    internal_scanner = (
+        event_id in scanner_tokens
+        and hmac.compare_digest(
+            scanner_tokens.get(event_id, ""),
+            internal_token
+        )
+    )
+    if not internal_scanner:
+        if not session.get("user_id"):
+            return jsonify(success=False, message="Authentication required."), 401
+
+        if session.get("role") not in {"super_admin", "user"}:
+            return jsonify(success=False, message="Forbidden."), 403
+
     conn = get_db_connection()
     try:
-        event = conn.execute(
-            "SELECT id, status FROM events WHERE id = ?",
-            (event_id,)
-        ).fetchone()
+        event = get_owned_event(event_id, conn)
     finally:
         conn.close()
 
@@ -1034,7 +1405,8 @@ def api_attendance():
         student_name=student_name,
         branch=branch,
         year=year,
-        validate_event=False
+        validate_event=False,
+        owner_id=None if internal_scanner or is_super_admin() else get_authenticated_user_id()
     )
 
     if result.get("success"):

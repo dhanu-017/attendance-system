@@ -126,6 +126,63 @@ def init_db():
     conn = get_db_connection()
     try:
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL DEFAULT '',
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                role TEXT NOT NULL DEFAULT 'user'
+                    CHECK (role IN ('super_admin', 'user')),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'users_role_check'
+                      AND conrelid = 'users'::regclass
+                ) THEN
+                    ALTER TABLE users DROP CONSTRAINT users_role_check;
+                END IF;
+            END $$;
+        """)
+        conn.execute("""
+            UPDATE users
+            SET role = 'super_admin'
+            WHERE role = 'admin'
+        """)
+        conn.execute("""
+            ALTER TABLE users
+            ADD CONSTRAINT users_role_check
+            CHECK (role IN ('super_admin', 'user'))
+        """)
+
+        admin_username = os.getenv("ADMIN_USERNAME")
+        if admin_username:
+            conn.execute("""
+                INSERT INTO users (username, email, password_hash, is_active, role)
+                VALUES (?, ?, '', TRUE, 'super_admin')
+                ON CONFLICT (username) DO UPDATE SET
+                    role = 'super_admin',
+                    is_active = TRUE
+            """, (admin_username.strip(), f"{admin_username.strip().lower()}@local.invalid"))
+
+        super_admin = conn.execute("""
+            SELECT id FROM users
+            WHERE role = 'super_admin'
+            ORDER BY id ASC
+            LIMIT 1
+        """).fetchone()
+
+        if super_admin is None:
+            raise RuntimeError("Could not create the legacy Super Admin account.")
+        super_admin_id = super_admin["id"]
+
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS events (
                 id SERIAL PRIMARY KEY,
                 event_name TEXT NOT NULL,
@@ -160,6 +217,90 @@ def init_db():
             )
         """)
 
+        # Add ownership columns to existing installations without rebuilding
+        # or deleting historical rows.
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT")
+        conn.execute("""
+            UPDATE users
+            SET email = LOWER(username) || '@local.invalid'
+            WHERE email IS NULL OR email = ''
+        """)
+        conn.execute("ALTER TABLE users ALTER COLUMN email SET NOT NULL")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP")
+        conn.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS owner_id INTEGER")
+        conn.execute("ALTER TABLE students ADD COLUMN IF NOT EXISTS owner_id INTEGER")
+
+        conn.execute("""
+            UPDATE events
+            SET owner_id = ?
+            WHERE owner_id IS NULL
+        """, (super_admin_id,))
+        conn.execute("""
+            UPDATE students
+            SET owner_id = ?
+            WHERE owner_id IS NULL
+        """, (super_admin_id,))
+
+        conn.execute("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'events_owner_id_fkey'
+                      AND conrelid = 'events'::regclass
+                ) THEN
+                    ALTER TABLE events
+                    ADD CONSTRAINT events_owner_id_fkey
+                    FOREIGN KEY (owner_id) REFERENCES users(id);
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'students_owner_id_fkey'
+                      AND conrelid = 'students'::regclass
+                ) THEN
+                    ALTER TABLE students
+                    ADD CONSTRAINT students_owner_id_fkey
+                    FOREIGN KEY (owner_id) REFERENCES users(id);
+                END IF;
+            END $$;
+        """)
+
+        # The original schema had a global unique register number. Replace only
+        # constraints that enforce that global uniqueness with owner-scoped
+        # uniqueness. Legacy rows have already been assigned to the Super Admin.
+        conn.execute("""
+            DO $$
+            DECLARE
+                constraint_record RECORD;
+            BEGIN
+                FOR constraint_record IN
+                    SELECT con.conname
+                    FROM pg_constraint con
+                    JOIN pg_attribute attr
+                      ON attr.attrelid = con.conrelid
+                     AND attr.attnum = ANY(con.conkey)
+                    WHERE con.conrelid = 'students'::regclass
+                      AND con.contype = 'u'
+                      AND attr.attname = 'register_number'
+                LOOP
+                    EXECUTE 'ALTER TABLE students DROP CONSTRAINT ' ||
+                            quote_ident(constraint_record.conname);
+                END LOOP;
+            END $$;
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_students_owner_register
+            ON students(owner_id, register_number)
+            WHERE owner_id IS NOT NULL
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_owner_id ON events(owner_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_students_owner_id ON students(owner_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_event_id ON attendance(event_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_student_id ON attendance(student_id)")
+
         conn.commit()
     except Exception:
         conn.rollback()
@@ -168,22 +309,32 @@ def init_db():
         conn.close()
 
 
-def get_all_events():
+def get_all_events(owner_id=None, allow_all=False):
     conn = get_db_connection()
     try:
+        if allow_all:
+            return conn.execute(
+                "SELECT * FROM events ORDER BY id DESC"
+            ).fetchall()
         return conn.execute(
-            "SELECT * FROM events ORDER BY id DESC"
+            "SELECT * FROM events WHERE owner_id = ? ORDER BY id DESC",
+            (owner_id,),
         ).fetchall()
     finally:
         conn.close()
 
 
-def get_event(event_id):
+def get_event(event_id, owner_id=None, allow_all=False):
     conn = get_db_connection()
     try:
+        if allow_all:
+            return conn.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
         return conn.execute(
-            "SELECT * FROM events WHERE id = ?",
-            (event_id,),
+            "SELECT * FROM events WHERE id = ? AND owner_id = ?",
+            (event_id, owner_id),
         ).fetchone()
     finally:
         conn.close()

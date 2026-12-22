@@ -10,6 +10,7 @@ def mark_attendance(
     branch,
     year,
     validate_event=True,
+    owner_id=None,
 ):
     """
     Save student details and mark attendance for the selected event.
@@ -24,7 +25,7 @@ def mark_attendance(
     try:
         if validate_event:
             event = conn.execute("""
-                SELECT id, status
+                SELECT id, status, owner_id
                 FROM events
                 WHERE id = ?
             """, (event_id,)).fetchone()
@@ -39,6 +40,11 @@ def mark_attendance(
                 return {
                     "success": False,
                     "message": "This event is not active."
+                }
+            if owner_id is not None and event["owner_id"] != owner_id:
+                return {
+                    "success": False,
+                    "message": "Event not found."
                 }
 
         # Validate and normalize student details.
@@ -58,8 +64,16 @@ def mark_attendance(
                 "message": "Invalid student year."
             }
 
-        # Insert or update legacy student records.
-        # Match the conditional unique index in Neon PostgreSQL.
+        if owner_id is None:
+            event_owner = conn.execute(
+                "SELECT owner_id FROM events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+            if event_owner is None:
+                return {"success": False, "message": "Event not found."}
+            owner_id = event_owner["owner_id"]
+
+        # Insert or update only the authenticated event owner's student record.
         student_result = conn.execute("""
             INSERT INTO students (
                 register_number,
@@ -68,9 +82,9 @@ def mark_attendance(
                 year,
                 owner_id
             )
-            VALUES (?, ?, ?, ?, NULL)
-            ON CONFLICT (register_number)
-            WHERE owner_id IS NULL
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (owner_id, register_number)
+            WHERE owner_id IS NOT NULL
             DO UPDATE SET
                 student_name = EXCLUDED.student_name,
                 branch = EXCLUDED.branch,
@@ -81,6 +95,7 @@ def mark_attendance(
             student_name,
             branch,
             year,
+            owner_id,
         )).fetchone()
 
         if student_result is None:

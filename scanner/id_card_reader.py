@@ -22,6 +22,7 @@ load_dotenv(BASE_DIR / ".env")
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 FLASK_URL = os.getenv("FLASK_URL", "http://127.0.0.1:5000").rstrip("/")
 EVENT_ID = os.getenv("EVENT_ID")
+SCANNER_TOKEN = os.getenv("SCANNER_TOKEN", "")
 
 IMAGE_DIR = BASE_DIR / "captured_images"
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
@@ -249,6 +250,7 @@ def send_attendance(student):
         response = requests.post(
             f"{FLASK_URL}/api/attendance",
             json=payload,
+            headers={"X-Scanner-Token": SCANNER_TOKEN},
             timeout=30
         )
 

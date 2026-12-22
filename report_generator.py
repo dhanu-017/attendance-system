@@ -39,15 +39,21 @@ def format_check_in(value):
         return text
 
 
-def get_event_data(event_id, branch=None, year=None):
+def get_event_data(event_id, branch=None, year=None, owner_id=None, allow_all=False):
     """Fetch event details and only the students matching the selected filters."""
     conn = get_db_connection()
 
     try:
-        event = conn.execute(
-            "SELECT * FROM events WHERE id = ?",
-            (event_id,)
-        ).fetchone()
+        if allow_all:
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (event_id,)
+            ).fetchone()
+        else:
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ? AND owner_id = ?",
+                (event_id, owner_id)
+            ).fetchone()
 
         if event is None:
             raise ValueError("Event not found.")
@@ -100,9 +106,9 @@ def get_event_data(event_id, branch=None, year=None):
     return dict(event), data
 
 
-def generate_csv(event_id, branch=None, year=None):
+def generate_csv(event_id, branch=None, year=None, owner_id=None, allow_all=False):
     """Generate a filtered CSV containing event details and the student list only."""
-    event, data = get_event_data(event_id, branch, year)
+    event, data = get_event_data(event_id, branch, year, owner_id, allow_all)
     filename = REPORT_DIR / f"event_{event_id}_attendance.csv"
 
     with open(filename, "w", newline="", encoding="utf-8-sig") as handle:
@@ -133,9 +139,9 @@ def generate_csv(event_id, branch=None, year=None):
     return filename
 
 
-def generate_excel(event_id, branch=None, year=None):
+def generate_excel(event_id, branch=None, year=None, owner_id=None, allow_all=False):
     """Generate a filtered Excel report with event details and student list only."""
-    event, data = get_event_data(event_id, branch, year)
+    event, data = get_event_data(event_id, branch, year, owner_id, allow_all)
     filename = REPORT_DIR / f"event_{event_id}_attendance.xlsx"
 
     report_rows = [
@@ -172,9 +178,9 @@ def _safe_report_name(value):
     return text or "Attendance Report"
 
 
-def generate_pdf(event_id, branch=None, year=None):
+def generate_pdf(event_id, branch=None, year=None, owner_id=None, allow_all=False):
     """Generate the requested PDF: event details followed by only the filtered student list."""
-    event, data = get_event_data(event_id, branch, year)
+    event, data = get_event_data(event_id, branch, year, owner_id, allow_all)
 
     # Use the actual event name in the downloaded filename. For example:
     # "AI WORKSHOP AIML 3year.pdf"
@@ -265,7 +271,7 @@ def generate_pdf(event_id, branch=None, year=None):
     return filename
 
 
-def generate_filtered_report(event_id, report_type, branch=None, year=None):
+def generate_filtered_report(event_id, report_type, branch=None, year=None, owner_id=None, allow_all=False):
     """Generate a filtered report using the same event-details + student-list layout."""
     functions = {
         "csv": generate_csv,
@@ -276,7 +282,7 @@ def generate_filtered_report(event_id, report_type, branch=None, year=None):
     if report_type not in functions:
         raise ValueError("Unsupported report format.")
 
-    return functions[report_type](event_id, branch, year)
+    return functions[report_type](event_id, branch, year, owner_id, allow_all)
 
 
 if __name__ == "__main__":

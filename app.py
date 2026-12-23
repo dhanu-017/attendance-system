@@ -18,6 +18,7 @@ from flask import (
     session, flash, send_file, abort, jsonify
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from database import init_db, get_db_connection
@@ -59,6 +60,10 @@ app.config["SESSION_COOKIE_SECURE"] = (
     and APP_URL.startswith("https://")
     and "your-domain.example" not in APP_URL
 )
+app.config["SESSION_COOKIE_SAMESITE"] = os.getenv(
+    "SESSION_COOKIE_SAMESITE",
+    "None" if os.getenv("APP_ENV", "development").lower() == "production" else "Lax",
+)
 
 @app.template_filter("ddmmyyyy")
 def ddmmyyyy(value):
@@ -89,6 +94,7 @@ if not ADMIN_USERNAME or not ADMIN_PASSWORD:
 camera_process = None
 reader_process = None
 scanner_event_id = None
+scanner_owner_id = None
 scanner_lock = threading.Lock()
 scanner_tokens = {}
 
@@ -112,7 +118,7 @@ def scanner_is_running():
 
 
 def stop_scanner_processes():
-    global camera_process, reader_process, scanner_event_id
+    global camera_process, reader_process, scanner_event_id, scanner_owner_id
 
     with scanner_lock:
         processes = [reader_process, camera_process]
@@ -132,11 +138,12 @@ def stop_scanner_processes():
         camera_process = None
         reader_process = None
         scanner_event_id = None
+        scanner_owner_id = None
         scanner_tokens.clear()
 
 
-def start_scanner_processes(event_id):
-    global camera_process, reader_process, scanner_event_id
+def start_scanner_processes(event_id, owner_id=None):
+    global camera_process, reader_process, scanner_event_id, scanner_owner_id
 
     with scanner_lock:
         if (
@@ -151,6 +158,7 @@ def start_scanner_processes(event_id):
         camera_process = None
         reader_process = None
         scanner_event_id = None
+        scanner_owner_id = None
 
         if not CAMERA_SCRIPT.is_file():
             return False, f"Camera script not found: {CAMERA_SCRIPT}"
@@ -180,6 +188,7 @@ def start_scanner_processes(event_id):
             )
 
             scanner_event_id = event_id
+            scanner_owner_id = owner_id
             return True, "Camera and ID card reader started."
 
         except Exception as error:
@@ -193,8 +202,17 @@ def start_scanner_processes(event_id):
             camera_process = None
             reader_process = None
             scanner_event_id = None
+            scanner_owner_id = None
 
             return False, f"Could not start scanner: {error}"
+
+
+def stop_scanner_for_current_user():
+    user_id = session.get("user_id")
+    if user_id and scanner_event_id is not None and (
+        session.get("role") == "super_admin" or scanner_owner_id == user_id
+    ):
+        stop_scanner_processes()
 
 
 # --------------------------------------------------
@@ -230,6 +248,9 @@ def protect_requests():
                     return None
             except (TypeError, ValueError):
                 pass
+        if request.path.startswith("/api/") and request.endpoint != "api_auth_login":
+            if not session.get("user_id"):
+                return jsonify(success=False, message="Authentication required."), 401
         expected = session.get("csrf_token")
         provided = request.form.get("csrf_token") or request.headers.get("X-CSRFToken")
         if not expected or not provided or not hmac.compare_digest(expected, provided):
@@ -249,7 +270,43 @@ def add_security_headers(response):
             "Strict-Transport-Security",
             "max-age=31536000; includeSubDomains"
         )
+    frontend_origin = os.getenv("FRONTEND_ORIGIN", "").rstrip("/")
+    request_origin = request.headers.get("Origin", "").rstrip("/")
+    if frontend_origin and request_origin == frontend_origin:
+        response.headers["Access-Control-Allow-Origin"] = frontend_origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Access-Control-Allow-Headers"] = (
+            "Content-Type, X-CSRFToken, X-Scanner-Token"
+        )
+        response.headers["Access-Control-Allow-Methods"] = (
+            "GET, POST, PATCH, DELETE, OPTIONS"
+        )
+        response.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
+        response.headers.add("Vary", "Origin")
+    if (
+        request.path.startswith("/api/")
+        or session.get("user_id")
+        or request.endpoint in {"login", "logout"}
+        or response.mimetype == "text/html"
+    ):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
     return response
+
+
+@app.errorhandler(HTTPException)
+def handle_api_http_exception(error):
+    if request.path.startswith("/api/"):
+        return jsonify(success=False, message=error.description), error.code
+    return error
+
+
+@app.errorhandler(500)
+def handle_api_server_error(error):
+    if request.path.startswith("/api/"):
+        return jsonify(success=False, message="Internal server error."), 500
+    return error
 
 
 @app.get("/healthz")
@@ -315,6 +372,539 @@ def user_required(route):
     return wrapper
 
 
+def api_login_required(route):
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        user_id = session.get("user_id")
+        role = session.get("role")
+        if not user_id:
+            return jsonify(success=False, message="Authentication required."), 401
+        if role not in {"super_admin", "user"}:
+            session.clear()
+            return jsonify(success=False, message="Forbidden."), 403
+        conn = get_db_connection()
+        try:
+            account = conn.execute(
+                "SELECT role, is_active FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if account is None or account["role"] != role:
+            session.clear()
+            return jsonify(success=False, message="Session expired."), 401
+        if not account["is_active"]:
+            session.clear()
+            return jsonify(success=False, message="Account is inactive.", session_expired=True), 403
+        return route(*args, **kwargs)
+    return wrapper
+
+
+def api_role_required(role):
+    def decorate(route):
+        @api_login_required
+        @wraps(route)
+        def wrapper(*args, **kwargs):
+            if session.get("role") != role:
+                return jsonify(success=False, message="Forbidden."), 403
+            return route(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+api_admin_required = api_role_required("super_admin")
+api_user_required = api_role_required("user")
+
+
+def current_api_user():
+    user_id = session.get("user_id")
+    role = session.get("role")
+    if not user_id or role not in {"super_admin", "user"}:
+        return None
+
+    conn = get_db_connection()
+    try:
+        account = conn.execute(
+            "SELECT id, username, role, is_active FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if account is None or account["role"] != role:
+        session.clear()
+        return None
+    if not account["is_active"]:
+        session.clear()
+        return None
+
+    session["username"] = account["username"]
+    return {
+        "id": account["id"],
+        "username": account["username"],
+        "role": account["role"],
+    }
+
+
+@app.get("/api/auth/session")
+def api_auth_session():
+    user = current_api_user()
+    return jsonify(
+        authenticated=user is not None,
+        user=user,
+        csrf_token=get_csrf_token(),
+    )
+
+
+def authenticate_credentials(username, password):
+    conn = get_db_connection()
+    try:
+        if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
+            account = conn.execute(
+                "SELECT id, username, role, is_active FROM users WHERE username = ? AND role = 'super_admin'",
+                (ADMIN_USERNAME,),
+            ).fetchone()
+            if account is None:
+                return None, "Super Admin account is not initialized.", 403
+            if not account["is_active"]:
+                return None, "Super Admin account is inactive.", 403
+            return account, None, 200
+
+        account = conn.execute(
+            "SELECT id, username, password_hash, is_active, role FROM users WHERE username = ?",
+            (username,),
+        ).fetchone()
+        if (
+            account is None
+            or account["role"] != "user"
+            or not check_password_hash(account["password_hash"], password)
+        ):
+            return None, "Invalid username or password.", 401
+        if not account["is_active"]:
+            return None, "Account is inactive.", 403
+        return account, None, 200
+    finally:
+        conn.close()
+
+
+@app.post("/api/auth/login")
+def api_auth_login():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message="Invalid login request."), 400
+
+    username = str(data.get("username", "")).strip()
+    password = data.get("password", "")
+    if not username or not isinstance(password, str) or not password:
+        return jsonify(success=False, message="Username and password are required."), 400
+
+    account, error_message, status = authenticate_credentials(username, password)
+    if error_message:
+        return jsonify(success=False, message=error_message), status
+
+    session.clear()
+    session["user_id"] = account["id"]
+    session["username"] = account["username"]
+    session["role"] = account["role"]
+    session.permanent = True
+    csrf_token = get_csrf_token()
+    return jsonify(
+        success=True,
+        user={
+            "id": account["id"],
+            "username": account["username"],
+            "role": account["role"],
+        },
+        csrf_token=csrf_token,
+    )
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    stop_scanner_for_current_user()
+    session.clear()
+    response = jsonify(success=True)
+    response.delete_cookie(app.config["SESSION_COOKIE_NAME"])
+    return response
+
+
+@app.get("/api/admin/dashboard")
+@api_admin_required
+def api_admin_dashboard():
+    conn = get_db_connection()
+    try:
+        users = conn.execute("""
+            SELECT u.id, u.username, u.is_active, u.created_at,
+                   COUNT(DISTINCT e.id) AS event_count,
+                   COUNT(DISTINCT a.id) AS attendance_count
+            FROM users u
+            LEFT JOIN events e ON e.owner_id = u.id
+            LEFT JOIN attendance a ON a.event_id = e.id
+            WHERE u.role = 'user'
+            GROUP BY u.id, u.username, u.is_active, u.created_at
+            ORDER BY u.created_at DESC
+        """).fetchall()
+        overall = conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM users WHERE role = 'user') AS total_users,
+                (SELECT COUNT(*) FROM users WHERE role = 'user' AND is_active) AS active_users,
+                (SELECT COUNT(*) FROM users WHERE role = 'user' AND NOT is_active) AS inactive_users,
+                (SELECT COUNT(*) FROM events) AS total_events,
+                (SELECT COUNT(*) FROM students) AS total_students,
+                (SELECT COUNT(*) FROM attendance) AS total_attendance
+        """).fetchone()
+    finally:
+        conn.close()
+    return jsonify(users=users, overall=overall)
+
+
+@app.post("/api/admin/users")
+@api_admin_required
+def api_create_user():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message="Invalid user request."), 400
+    username = str(data.get("username", "")).strip()
+    password = data.get("password", "")
+    if not username or not isinstance(password, str) or not password:
+        return jsonify(success=False, message="Username and password are required."), 400
+    if len(password) < 8:
+        return jsonify(success=False, message="Password must be at least 8 characters."), 400
+
+    conn = get_db_connection()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?)",
+            (username,),
+        ).fetchone()
+        if existing:
+            return jsonify(success=False, message="A user with that username already exists."), 409
+        conn.execute("""
+            INSERT INTO users (username, email, password_hash, is_active, role)
+            VALUES (?, ?, ?, TRUE, 'user')
+        """, (username, f"{username.lower()}@local.invalid", generate_password_hash(password)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("API user creation failed.")
+        return jsonify(success=False, message="Could not create the user account."), 500
+    finally:
+        conn.close()
+    return jsonify(success=True, message="User account created."), 201
+
+
+@app.get("/api/admin/users/<int:user_id>")
+@api_admin_required
+def api_user_detail(user_id):
+    conn = get_db_connection()
+    try:
+        user = conn.execute(
+            "SELECT id, username, is_active, created_at FROM users WHERE id = ? AND role = 'user'",
+            (user_id,),
+        ).fetchone()
+        if user is None:
+            return jsonify(success=False, message="User not found."), 404
+        events = conn.execute("""
+            SELECT e.id, e.event_name, e.event_type, e.event_date, e.venue, e.status,
+                   COUNT(DISTINCT a.id) AS attendance_count
+            FROM events e
+            LEFT JOIN attendance a ON a.event_id = e.id
+            WHERE e.owner_id = ?
+            GROUP BY e.id
+            ORDER BY e.id DESC
+        """, (user_id,)).fetchall()
+        stats = conn.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM events WHERE owner_id = ?) AS event_count,
+                (SELECT COUNT(*) FROM students WHERE owner_id = ?) AS student_count,
+                (SELECT COUNT(*) FROM attendance a JOIN events e ON e.id = a.event_id
+                 WHERE e.owner_id = ?) AS attendance_count
+        """, (user_id, user_id, user_id)).fetchone()
+        attendance = conn.execute("""
+            SELECT e.id AS event_id, e.event_name, s.register_number, s.student_name,
+                   s.branch, s.year, a.check_in_time
+            FROM attendance a
+            JOIN events e ON e.id = a.event_id
+            JOIN students s ON s.id = a.student_id
+            WHERE e.owner_id = ?
+            ORDER BY a.check_in_time DESC
+            LIMIT 500
+        """, (user_id,)).fetchall()
+    finally:
+        conn.close()
+    return jsonify(user=user, events=events, stats=stats, attendance=attendance)
+
+
+@app.patch("/api/admin/users/<int:user_id>")
+@api_admin_required
+def api_edit_user(user_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message="Invalid user request."), 400
+    username = str(data.get("username", "")).strip()
+    password = data.get("password", "")
+    is_active = data.get("is_active", False)
+    if not username:
+        return jsonify(success=False, message="Username is required."), 400
+    if not isinstance(password, str):
+        return jsonify(success=False, message="Invalid password."), 400
+    if not isinstance(is_active, bool):
+        return jsonify(success=False, message="Invalid account status."), 400
+    if password and len(password) < 8:
+        return jsonify(success=False, message="Password must be at least 8 characters."), 400
+
+    conn = get_db_connection()
+    try:
+        user = conn.execute(
+            "SELECT id FROM users WHERE id = ? AND role = 'user'",
+            (user_id,),
+        ).fetchone()
+        if user is None:
+            return jsonify(success=False, message="User not found."), 404
+        existing = conn.execute(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id <> ?",
+            (username, user_id),
+        ).fetchone()
+        if existing:
+            return jsonify(success=False, message="A user with that username already exists."), 409
+        if password:
+            conn.execute("""
+                UPDATE users SET username = ?, password_hash = ?, is_active = ?
+                WHERE id = ? AND role = 'user'
+            """, (username, generate_password_hash(password), is_active, user_id))
+        else:
+            conn.execute("""
+                UPDATE users SET username = ?, is_active = ?
+                WHERE id = ? AND role = 'user'
+            """, (username, is_active, user_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("API user update failed.")
+        return jsonify(success=False, message="Could not update the user account."), 500
+    finally:
+        conn.close()
+    return jsonify(success=True, message="User account updated.")
+
+
+@app.delete("/api/admin/users/<int:user_id>")
+@api_admin_required
+def api_delete_user(user_id):
+    conn = get_db_connection()
+    try:
+        user = conn.execute(
+            "SELECT id FROM users WHERE id = ? AND role = 'user'",
+            (user_id,),
+        ).fetchone()
+        if user is None:
+            return jsonify(success=False, message="User not found."), 404
+        if scanner_event_id is not None:
+            scanner_event = get_owned_event(scanner_event_id, conn)
+            if scanner_event and scanner_event["owner_id"] == user_id:
+                stop_scanner_processes()
+        conn.execute("""
+            DELETE FROM attendance
+            WHERE event_id IN (SELECT id FROM events WHERE owner_id = ?)
+               OR student_id IN (SELECT id FROM students WHERE owner_id = ?)
+        """, (user_id, user_id))
+        conn.execute("DELETE FROM events WHERE owner_id = ?", (user_id,))
+        conn.execute("DELETE FROM students WHERE owner_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ? AND role = 'user'", (user_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("API user deletion failed.")
+        return jsonify(success=False, message="Could not delete the user account."), 500
+    finally:
+        conn.close()
+    return jsonify(success=True, message="User account and owned data deleted.")
+
+
+@app.get("/api/dashboard")
+@api_user_required
+def api_dashboard():
+    owner_id = get_authenticated_user_id()
+    conn = get_db_connection()
+    try:
+        events = conn.execute("""
+            SELECT e.id, e.event_name, e.event_type, e.event_date, e.venue, e.status,
+                   COUNT(DISTINCT a.student_id) AS total_attendees
+            FROM events e
+            LEFT JOIN attendance a ON a.event_id = e.id
+            WHERE e.owner_id = ?
+            GROUP BY e.id
+            ORDER BY e.id DESC
+        """, (owner_id,)).fetchall()
+    finally:
+        conn.close()
+    return jsonify(username=session.get("username"), events=events)
+
+
+@app.post("/api/events")
+@api_login_required
+def api_create_event():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message="Invalid event request."), 400
+    event_name = str(data.get("event_name", "")).strip()
+    event_date = str(data.get("event_date", "")).strip()
+    event_type = str(data.get("event_type", "Other")).strip()
+    venue = str(data.get("venue", "")).strip()
+    if event_type == "Other":
+        event_type = str(data.get("custom_event_type", "")).strip()
+    if not event_name or not event_type or not venue:
+        return jsonify(success=False, message="Please fill in all event details."), 400
+    try:
+        event_date = datetime.strptime(event_date, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return jsonify(success=False, message="Please select a valid event date."), 400
+
+    conn = get_db_connection()
+    try:
+        inserted = conn.execute("""
+            INSERT INTO events (event_name, event_type, event_date, venue, status, owner_id)
+            VALUES (?, ?, ?, ?, 'active', ?)
+            RETURNING id
+        """, (event_name, event_type, event_date, venue, get_authenticated_user_id())).fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("API event creation failed.")
+        return jsonify(success=False, message="Could not create the event."), 500
+    finally:
+        conn.close()
+    return jsonify(success=True, event_id=inserted["id"]), 201
+
+
+@app.get("/api/events/<int:event_id>")
+@api_login_required
+def api_event_detail(event_id):
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+        if event is None:
+            return jsonify(success=False, message="Event not found."), 404
+        attendance = conn.execute("""
+            SELECT s.register_number, s.student_name, s.branch, s.year, a.check_in_time
+            FROM attendance a
+            JOIN students s ON s.id = a.student_id
+            WHERE a.event_id = ?
+            ORDER BY a.check_in_time
+        """, (event_id,)).fetchall()
+    finally:
+        conn.close()
+    return jsonify(event=event, attendance=attendance)
+
+
+@app.delete("/api/events/<int:event_id>")
+@api_login_required
+def api_delete_event(event_id):
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+        if event is None:
+            return jsonify(success=False, message="Event not found."), 404
+        if scanner_event_id == event_id:
+            stop_scanner_processes()
+        conn.execute("DELETE FROM attendance WHERE event_id = ?", (event_id,))
+        conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("API event deletion failed.")
+        return jsonify(success=False, message="Could not delete the event."), 500
+    finally:
+        conn.close()
+    return jsonify(success=True, message="Event and its attendance records deleted.")
+
+
+@app.delete("/api/events/<int:event_id>/attendance/<register_number>")
+@api_login_required
+def api_delete_attendance(event_id, register_number):
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+        if event is None:
+            return jsonify(success=False, message="Event not found."), 404
+        conn.execute("""
+            DELETE FROM attendance
+            WHERE event_id = ?
+              AND student_id = (
+                  SELECT id FROM students
+                  WHERE register_number = ? AND owner_id = ?
+              )
+        """, (event_id, register_number, event["owner_id"]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("API attendance deletion failed.")
+        return jsonify(success=False, message="Could not remove attendance."), 500
+    finally:
+        conn.close()
+    return jsonify(success=True, message="Student attendance removed from this event.")
+
+
+@app.get("/api/events/<int:event_id>/reports/options")
+@api_login_required
+def api_report_options(event_id):
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+        if event is None:
+            return jsonify(success=False, message="Event not found."), 404
+        raw_branches = conn.execute("""
+            SELECT DISTINCT s.branch FROM attendance a
+            JOIN students s ON s.id = a.student_id
+            WHERE a.event_id = ? ORDER BY s.branch
+        """, (event_id,)).fetchall()
+        raw_years = conn.execute("""
+            SELECT DISTINCT s.year FROM attendance a
+            JOIN students s ON s.id = a.student_id
+            WHERE a.event_id = ? ORDER BY s.year
+        """, (event_id,)).fetchall()
+    finally:
+        conn.close()
+    branches = sorted({normalize_branch(row["branch"]) for row in raw_branches if row["branch"]})
+    years = [row["year"] for row in raw_years]
+    return jsonify(event=event, branches=branches, years=years)
+
+
+@app.get("/api/events/<int:event_id>/reports/<report_type>")
+@api_login_required
+def api_download_report(event_id, report_type):
+    if report_type not in {"csv", "excel", "pdf"}:
+        return jsonify(success=False, message="Unsupported report format."), 404
+    branch = request.args.get("branch", "").strip()
+    year = request.args.get("year", "").strip()
+    if year and not year.isdigit():
+        return jsonify(success=False, message="Invalid year filter."), 400
+
+    conn = get_db_connection()
+    try:
+        event = get_owned_event(event_id, conn)
+    finally:
+        conn.close()
+    if event is None:
+        return jsonify(success=False, message="Event not found."), 404
+
+    try:
+        from report_generator import generate_filtered_report
+        path = generate_filtered_report(
+            event_id,
+            report_type,
+            branch or None,
+            int(year) if year else None,
+            None if is_super_admin() else get_authenticated_user_id(),
+            is_super_admin(),
+        )
+        return send_file(path, as_attachment=True, download_name=os.path.basename(path))
+    except ValueError as error:
+        return jsonify(success=False, message=str(error)), 404
+    except Exception:
+        app.logger.exception("API report generation failed.")
+        return jsonify(success=False, message="Could not generate the report."), 500
+
+
 def is_super_admin():
     return session.get("role") == "super_admin"
 
@@ -351,61 +941,26 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
+        account, error_message, _ = authenticate_credentials(username, password)
+        if error_message:
+            flash(error_message)
+            return render_template("login.html")
 
-        if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
-            session.clear()
-            conn = get_db_connection()
-            try:
-                super_admin = conn.execute(
-                    "SELECT id, username FROM users WHERE username = ? AND role = 'super_admin'",
-                    (ADMIN_USERNAME,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if super_admin is None:
-                flash("Super Admin account is not initialized.")
-                return render_template("login.html")
-            session["user_id"] = super_admin["id"]
-            session["username"] = super_admin["username"]
-            session["role"] = "super_admin"
-            session["csrf_token"] = os.urandom(32).hex()
-            session.permanent = True
-            flash("Login successful.")
-            return redirect(url_for("dashboard"))
-
-        conn = get_db_connection()
-        try:
-            user = conn.execute(
-                "SELECT id, username, password_hash, is_active, role FROM users WHERE username = ?",
-                (username,),
-            ).fetchone()
-        finally:
-            conn.close()
-
-        if (
-            user
-            and user["role"] == "user"
-            and user["is_active"]
-            and check_password_hash(user["password_hash"], password)
-        ):
-            session.clear()
-            session["user_id"] = user["id"]
-            session["username"] = user["username"]
-            session["role"] = "user"
-            session["csrf_token"] = os.urandom(32).hex()
-            session.permanent = True
-            flash("Login successful.")
-            return redirect(url_for("dashboard"))
-
-        flash("Invalid username or password.")
+        session.clear()
+        session["user_id"] = account["id"]
+        session["username"] = account["username"]
+        session["role"] = account["role"]
+        session["csrf_token"] = os.urandom(32).hex()
+        session.permanent = True
+        flash("Login successful.")
+        return redirect(url_for("dashboard"))
 
     return render_template("login.html")
 
 
 @app.route("/logout")
 def logout():
-    if session.get("user_id"):
-        stop_scanner_processes()
+    stop_scanner_for_current_user()
 
     session.clear()
     flash("You have been logged out.")
@@ -808,7 +1363,7 @@ def start_scanner(event_id):
         flash("Use the browser camera scanner on the Scan page.")
         return redirect(url_for("scan_attendance", event_id=event_id))
 
-    success, message = start_scanner_processes(event_id)
+    success, message = start_scanner_processes(event_id, event["owner_id"])
     flash(message)
 
     return redirect(url_for("scan_attendance", event_id=event_id))
@@ -1005,7 +1560,7 @@ def delete_attendance(event_id, register_number):
 # --------------------------------------------------
 
 @app.route("/api/scan-image/<int:event_id>", methods=["POST"])
-@login_required
+@api_login_required
 def scan_image(event_id):
     """Process a live camera image in memory without saving it."""
 
@@ -1355,15 +1910,36 @@ def api_attendance():
         )
     )
     if not internal_scanner:
-        if not session.get("user_id"):
+        user_id = session.get("user_id")
+        role = session.get("role")
+        if not user_id:
             return jsonify(success=False, message="Authentication required."), 401
-
-        if session.get("role") not in {"super_admin", "user"}:
+        if role not in {"super_admin", "user"}:
             return jsonify(success=False, message="Forbidden."), 403
+        conn = get_db_connection()
+        try:
+            account = conn.execute(
+                "SELECT role, is_active FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if account is None or account["role"] != role:
+            session.clear()
+            return jsonify(success=False, message="Session expired."), 401
+        if not account["is_active"]:
+            session.clear()
+            return jsonify(success=False, message="Account is inactive.", session_expired=True), 403
 
     conn = get_db_connection()
     try:
-        event = get_owned_event(event_id, conn)
+        if internal_scanner:
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+        else:
+            event = get_owned_event(event_id, conn)
     finally:
         conn.close()
 
